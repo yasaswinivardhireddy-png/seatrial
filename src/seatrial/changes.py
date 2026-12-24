@@ -9,7 +9,8 @@ that mentions it. When a change cannot be explained that way, every test runs.
 from __future__ import annotations
 
 import ast
-import hashlib
+import contextlib
+import re
 import subprocess
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -25,17 +26,18 @@ BLOCKS = (ast.If, ast.Try, ast.With, ast.For, ast.While)
 class Piece:
     """A function, or a name bound on import."""
 
-    digest: str
+    code: tuple[ast.AST, ...]  # what makes it different from another version
     body: set[str] = field(default_factory=set)  # names mentioned when it is called
     setup: set[str] = field(default_factory=set)  # names mentioned when it is defined
     calls: set[str] = field(default_factory=set)  # the part of `setup` that may be executed then
+    imported: bool = False
 
 
 @dataclass
 class Module:
     functions: dict[str, Piece] = field(default_factory=dict)
     names: dict[str, Piece] = field(default_factory=dict)
-    effects: list[str] = field(default_factory=list)  # statements that run on import and bind no name
+    effects: list[ast.AST] = field(default_factory=list)  # statements that run on import and bind no name
 
 
 @dataclass
@@ -58,8 +60,8 @@ def last(name: str) -> str:
     return name.rpartition("::")[2].rpartition(".")[2]
 
 
-def digest(*nodes: ast.AST) -> str:
-    return hashlib.sha1("|".join(ast.dump(node) for node in nodes).encode()).hexdigest()
+def text(nodes: Iterable[ast.AST]) -> list[str]:
+    return [ast.dump(node) for node in nodes]  # without line numbers, so moved code is still the same code
 
 
 def mentions(*nodes: ast.AST) -> set[str]:
@@ -101,7 +103,7 @@ def _read(module: Module, body: list[ast.stmt], scope: str) -> None:
                 module.functions,
                 scope + node.name,
                 Piece(
-                    digest(code, node.args, *node.decorator_list),
+                    (code, node.args, *node.decorator_list),
                     body=mentions(code),
                     setup=mentions(*node.decorator_list, *defaults),
                     calls=mentions(*node.decorator_list) | calls(*defaults),
@@ -110,7 +112,7 @@ def _read(module: Module, body: list[ast.stmt], scope: str) -> None:
         elif isinstance(node, ast.ClassDef):
             hooks = [*node.decorator_list, *(k.value for k in node.keywords)]
             header = Piece(
-                digest(*node.bases, *hooks),
+                (*node.bases, *hooks),
                 setup=mentions(*node.bases, *hooks),
                 calls=mentions(*hooks) | calls(*node.bases),
             )
@@ -119,20 +121,20 @@ def _read(module: Module, body: list[ast.stmt], scope: str) -> None:
         elif isinstance(node, BLOCKS):
             _read_block(module, node, scope)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            origin = "." * getattr(node, "level", 0) + (getattr(node, "module", None) or "")
             for alias in node.names:
+                one = ast.ImportFrom(node.module, [alias], node.level) if isinstance(node, ast.ImportFrom) else alias
                 if alias.name == "*":
-                    module.effects.append(f"{origin}:*")
+                    module.effects.append(one)
                 else:
                     name = alias.asname or alias.name.partition(".")[0]
-                    _add(module.names, scope + name, Piece(f"{origin}:{alias.name}", setup=mentions(alias)))
+                    _add(module.names, scope + name, Piece((one,), setup=mentions(alias), imported=True))
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             value = [node.value] if node.value else []
             for name in mentions(*targets):
-                _add(module.names, scope + name, Piece(digest(node), setup=mentions(*value), calls=calls(*value)))
+                _add(module.names, scope + name, Piece((node,), setup=mentions(*value), calls=calls(*value)))
         elif not isinstance(node, ast.Pass) and not is_text(node):
-            module.effects.append(digest(node))
+            module.effects.append(node)
 
 
 def _read_block(module: Module, node: ast.stmt, scope: str) -> None:
@@ -145,17 +147,18 @@ def _read_block(module: Module, node: ast.stmt, scope: str) -> None:
         _read(inner, handler.body, scope)
     for kind, pieces in ((module.functions, inner.functions), (module.names, inner.names)):
         for name, piece in pieces.items():
-            extra = Piece(digest(*guard), setup=mentions(*guard), calls=calls(*guard))
             _add(kind, name, piece)
-            _add(kind, name, extra)
-    module.effects += [digest(*guard) + effect for effect in inner.effects]
+            _add(kind, name, Piece(tuple(guard), setup=mentions(*guard), calls=calls(*guard)))
+    if inner.effects:
+        module.effects += [*guard, *inner.effects]
 
 
 def _add(pieces: dict[str, Piece], name: str, new: Piece) -> None:
     """Merges repeated definitions: overloads, property setters, version-dependent branches."""
     if name in pieces:
         old = pieces[name]
-        new = Piece(old.digest + new.digest, old.body | new.body, old.setup | new.setup, old.calls | new.calls)
+        code, imported = old.code + new.code, old.imported and new.imported
+        new = Piece(code, old.body | new.body, old.setup | new.setup, old.calls | new.calls, imported)
     pieces[name] = new
 
 
@@ -187,7 +190,7 @@ def impact(
             before, after = parse(old.get(path, "")), parse(new.get(path, ""))
         except SyntaxError:
             return Impact(everything=f"{path} does not parse")
-        if path in old and path in new and before.effects != after.effects:
+        if path in old and path in new and text(before.effects) != text(after.effects):
             return Impact(everything=f"{path} changed a statement that runs on import")
 
         for name in _differences(before.functions, after.functions):
@@ -209,39 +212,36 @@ def impact(
 
 
 def _differences(before: Mapping[str, Piece], after: Mapping[str, Piece]) -> list[str]:
-    return [
-        n
-        for n in before.keys() | after.keys()
-        if n not in before or n not in after or before[n].digest != after[n].digest
-    ]
+    def same(name: str) -> bool:
+        return name in before and name in after and text(before[name].code) == text(after[name].code)
+
+    return [name for name in before.keys() | after.keys() if not same(name)]
 
 
 def _spread(result: Impact, names: set[str], executed: set[str], tree: Iterable[tuple[str, str]]) -> None:
     """Follows changed names through import-time code, then to every function that mentions them."""
-    modules = []
-    for path, source in tree:
-        try:
-            modules.append((path, parse(source)))
-        except SyntaxError:
-            continue
-
+    unread, modules = dict(tree), {}
     growing = True
     while growing:
         size = len(names) + len(executed) + len(result.functions)
-        for path, module in modules:
+        any_of_them = re.compile(rf"\b(?:{'|'.join(map(re.escape, names | executed))})\b")
+        for path in [path for path, source in unread.items() if any_of_them.search(source)]:
+            with contextlib.suppress(SyntaxError):
+                modules[path] = parse(unread.pop(path))
+        for path, module in modules.items():
             for name, piece in module.names.items():
                 if piece.setup & names or piece.calls & executed:
                     names.add(last(name))
                     result.classes.add(f"{path}::{name}")
-                elif not piece.calls and ":" in piece.digest and piece.setup & executed:
-                    executed.add(last(name))  # imported under another name
+                elif piece.imported and piece.setup & executed:
+                    executed.add(last(name))  # it may have another name here
             for name, piece in module.functions.items():
                 if piece.setup & names or piece.calls & executed:
                     result.functions.add(f"{path}::{name}")
                     executed.add(last(name))
         growing = len(names) + len(executed) + len(result.functions) > size
 
-    for path, module in modules:
+    for path, module in modules.items():
         result.functions |= {f"{path}::{name}" for name, piece in module.functions.items() if piece.body & names}
 
 
