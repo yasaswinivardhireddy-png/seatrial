@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.egg-info/
+*.gz
+.terraform/
+*.tfstate*
+infra/.build/
+infra/*_override.tf
+dist/

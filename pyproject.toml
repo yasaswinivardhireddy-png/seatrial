@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seatrial"
+version = "0.1.0"
+description = "Faster, more reliable CI: runs the tests a change can affect, quarantines flaky ones, finds the commit that broke a test and gates releases, on AWS."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["pytest>=8"]
+
+[project.optional-dependencies]
+aws = ["boto3>=1.35"]
+dev = ["boto3>=1.35", "moto[awslambda,cloudwatch,dynamodb,events,s3,sns,sqs]>=5", "mypy>=1.13", "ruff>=0.8"]
+
+[project.entry-points.pytest11]
+seatrial = "seatrial.plugin"
+
+[project.scripts]
+seatrial = "seatrial.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "examples/shipments"]
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "BLE", "PLE", "PLW"]
+ignore = ["PLW1510"]
+
+[tool.mypy]
+packages = ["seatrial"]
+mypy_path = "src"
+strict = false
+ignore_missing_imports = true

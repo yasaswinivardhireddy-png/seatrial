@@ -1,0 +1,60 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: ruff format --check . && ruff check .
+      - run: mypy
+      - run: pytest
+
+  infrastructure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+      - run: terraform fmt -check -recursive
+      - run: terraform -chdir=infra init -backend=false -lockfile=readonly
+      - run: terraform -chdir=infra validate
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - run: pip install -e ".[aws]"
+      - name: Start an emulated AWS
+        run: |
+          docker run -d --name localstack-main -p 4566:4566 \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -e SQS_CLOUDWATCH_METRICS_REPORT_INTERVAL=10 \
+            localstack/localstack:4.14.0
+          timeout 120 sh -c 'until curl -fs localhost:4566/_localstack/health; do sleep 1; done'
+      - run: python scripts/e2e.py
+      - if: failure()
+        run: docker logs localstack-main 2>&1 | tail -300

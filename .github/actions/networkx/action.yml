@@ -1,0 +1,23 @@
+name: NetworkX
+description: Installs Seatrial and a clone of NetworkX in ./networkx
+inputs:
+  commit:
+    description: The NetworkX commit to use
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: networkx/networkx
+        ref: ${{ inputs.commit }}
+        fetch-depth: 300
+        path: networkx
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+    - shell: bash
+      run: |
+        pip install -e . -e "./networkx[default,test]"
+        git -C networkx config user.name bench
+        git -C networkx config user.email bench@example.com
