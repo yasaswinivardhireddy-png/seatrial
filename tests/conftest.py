@@ -12,6 +12,8 @@ def quiet_environment(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     for name in ("GITHUB_SHA", "GITHUB_REF_NAME", "GITHUB_HEAD_REF", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
         monkeypatch.delenv(name, raising=False)
+    # Two edits in one second that keep the file's size would otherwise run the first one's bytecode.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
 
 
 @pytest.fixture
