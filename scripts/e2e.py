@@ -134,7 +134,9 @@ def select_tests(project: Project) -> None:
     print("\n# Selecting tests", flush=True)
     everything = project.build("--st-trace")
     check(everything["passed"], f"the first build passes with all {everything['ran']} tests")
-    wait_for("the schedule publishes the trace", lambda: state.load(SUITE).get("trace"))
+    s3 = boto3.client("s3")
+    wait_for("the schedule publishes the state", lambda: s3.list_objects_v2(Bucket=BUCKET, Prefix="state/")["KeyCount"])
+    check(state.load(SUITE)["trace"]["sha"] == everything["sha"], "the state has the trace of the first build")
 
     project.git("switch", "-q", "-c", "feature")
     project.edit("shipments/duties.py", '"95": Decimal("0.05")', '"95": Decimal("0.04")')
@@ -170,7 +172,7 @@ def find_culprit(project: Project) -> None:
     for i in range(32):
         if i == guilty:
             project.edit("shipments/tracking.py", 'times["released"]', 'times["release"]')
-        project.edit("shipments/routes.py", '"""The quickest way', f'"""({i}) The quickest way')
+        (project.folder / "shipments" / "version.py").write_text(f"VERSION = {i}\n")
         project.commit("Rename a status" if i == guilty else f"Change {i}")
     build = project.build(flake_rate=0.4)
     check(not build["passed"], "the flaky test still fails the build if there is a real bug")
