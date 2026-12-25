@@ -1,7 +1,7 @@
 """Measures change-based test selection on a real project.
 
-    bugs     puts random bugs into the project, one at a time, and checks that the selected tests
-             catch every bug that the full suite catches
+    bugs     puts random bugs into the project, one at a time, and checks that the tests that catch
+             them are among the selected ones
     history  replays real commits and compares the selected tests with the full suite
 
 Run it from a clone of the project, with the project and Seatrial installed. `--part 3/20` does one
@@ -153,7 +153,11 @@ def bugs(lab: Lab, options: argparse.Namespace) -> list[dict]:
         caught = by_all = code != 0
         if not caught:
             # The tests that run the changed code have just passed in time, so there is no endless loop to wait for.
-            by_all = lab.pytest(tree, "-x")[0] != 0
+            chosen = {test["id"] for test in report.unpack(out.read_bytes())["tests"]}
+            everything = tree.parent / f"{tree.name}.all.gz"
+            by_all = lab.pytest(tree, "--seatrial", "--st-retries=0", f"--st-report={everything}")[0] != 0
+            failed = {t["id"] for t in report.unpack(everything.read_bytes())["tests"] if t["outcome"] == "failed"}
+            caught = bool(failed & chosen)  # a randomized test can miss a bug once and catch it the next time
         git(tree, "checkout", "--quiet", "--force", commit)
         result = {"bug": what, "selected_catch_it": caught, "all_catch_it": by_all, "seconds": round(seconds, 1)}
         print(json.dumps(result), flush=True)

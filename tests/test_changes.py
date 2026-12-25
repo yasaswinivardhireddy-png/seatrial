@@ -97,10 +97,30 @@ def test_affected_functions(path, before, after, expected):
         ),
         pytest.param("app.py", "def ready(", "def ready(:", id="syntax error"),
         pytest.param("app.py", "def area(self)", "def __init_subclass__(cls)", id="runs when a class is created"),
+        pytest.param("app.py", "def ready(", "def pytest_generate_tests(m): pass\n\ndef ready(", id="pytest hook"),
+        pytest.param(
+            "app.py",
+            "def ready(",
+            "@fixture(autouse=True)\ndef clean(): pass\n\ndef ready(",
+            id="fixture for every test",
+        ),
     ],
 )
 def test_runs_everything_when_unsure(path, before, after):
     assert isinstance(affected(path, before, after), str)
+
+
+def test_what_pytest_uses_by_itself():
+    """No code mentions a mark or a new fixture, but the tests in the file depend on them."""
+    old = "import pytest\nfrom app import FAST\npytestmark = pytest.mark.skipif(FAST)\ndef test_a(db): pass\n"
+    mark = impact({"test_a.py": old}, {"test_a.py": old.replace("skipif(FAST)", "slow")}, [("test_a.py", old)])
+    assert mark.hits("test_a.py::test_a") and not mark.everything
+    constant = impact(
+        {"app.py": "FAST = 0\n"}, {"app.py": "FAST = 1\n"}, [("app.py", "FAST = 1\n"), ("test_a.py", old)]
+    )
+    assert constant.hits("test_a.py::test_a")
+    fixture = old + "@pytest.fixture\ndef db(): return 1\n"
+    assert impact({"test_a.py": old}, {"test_a.py": fixture}, [("test_a.py", fixture)]).hits("test_a.py::test_a")
 
 
 def test_other_files():

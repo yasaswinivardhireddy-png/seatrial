@@ -24,6 +24,7 @@ NOT_CODE = (
     ".github/*", ".gitignore", ".gitattributes", ".editorconfig", ".pre-commit-config.yaml",
 )  # fmt: skip
 CLASS_HOOKS = {"__init_subclass__", "__set_name__", "__prepare__", "__mro_entries__"}
+FIXTURE = {"fixture", ".fixture"}
 BLOCKS = (ast.If, ast.Try, ast.With, ast.For, ast.While)
 
 
@@ -242,8 +243,13 @@ def impact(
         changed = []
         for name in _differences(before.functions, after.functions):
             owner, _, simple = name.rpartition(".")
-            if simple in CLASS_HOOKS:
-                return Impact(everything=f"{path} changed {name}, which runs when classes are created")
+            if simple in CLASS_HOOKS or simple.startswith("pytest_"):
+                return Impact(everything=f"{path} changed {name}, which no code has to mention")
+            piece = after.functions.get(name)
+            if piece and not FIXTURE.isdisjoint(piece.setup):  # tests can use a fixture without mentioning it
+                if "arg='autouse'" in "".join(text(piece.code)):
+                    return Impact(everything=f"{path} changed {name}, a fixture that tests use by default")
+                result.functions |= {f"{path}::{function}" for function in after.functions}
             if name in before.functions:
                 result.functions.add(f"{path}::{name}")
                 for part in filter(None, (name, owner)):
@@ -294,8 +300,9 @@ def _spread(result: Impact, names: Names, executed: Names, unread: dict[str, str
                     executed.add(path, name)
 
     for path, module in modules.items():
+        marked = "pytestmark" in names.inside[path]  # pytest applies it to every test in the file
         for name, piece in module.functions.items():
-            if names.seen_by(path, module, piece.body):
+            if marked or names.seen_by(path, module, piece.body):
                 result.functions.add(f"{path}::{name}")
 
 
