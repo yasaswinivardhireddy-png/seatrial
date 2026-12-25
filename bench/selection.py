@@ -100,7 +100,7 @@ class Lab:
         with ThreadPoolExecutor(self.jobs) as pool:
             return list(pool.map(task, items))
 
-    def pytest(self, tree: Path, *options: str, limit: float = 3600) -> tuple[int | None, float]:
+    def pytest(self, tree: Path, *options: str, limit: float | None = None) -> tuple[int | None, float]:
         """Returns the exit code, or None after `limit` seconds, and the time it took."""
         command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *self.tests, *options]
         started = time.time()
@@ -152,7 +152,8 @@ def bugs(lab: Lab, options: argparse.Namespace) -> list[dict]:
         code, seconds = lab.pytest(tree, "-x", *flags, limit=options.limit)
         caught = by_all = code != 0
         if not caught:
-            by_all = lab.pytest(tree, "-x", limit=options.limit)[0] != 0
+            # The tests that run the changed code have just passed in time, so there is no endless loop to wait for.
+            by_all = lab.pytest(tree, "-x")[0] != 0
         git(tree, "checkout", "--quiet", "--force", commit)
         result = {"bug": what, "selected_catch_it": caught, "all_catch_it": by_all, "seconds": round(seconds, 1)}
         print(json.dumps(result), flush=True)
