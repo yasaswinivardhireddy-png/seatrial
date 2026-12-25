@@ -176,6 +176,7 @@ def find_culprit(project: Project) -> None:
         project.commit("Rename a status" if i == guilty else f"Change {i}")
     build = project.build(flake_rate=0.4)
     check(not build["passed"], "the flaky test still fails the build if there is a real bug")
+    wait_until_stored()  # the gate says no as soon as it knows of one failure, but here all of them matter
     gate = seatrial("gate", "--sha", build["sha"])
     print(gate.stdout)
     check(gate.returncode == 1 and "2 tests failed, probably for 1 reason" in gate.stdout, "the gate holds the release")
