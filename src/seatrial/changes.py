@@ -3,7 +3,8 @@
 A trace says which functions each test ran, so a changed function leads straight to its tests. The
 rest of this file is about code that runs on import, before any test: constants, decorators, base
 classes. Python looks all of that up by name, so a changed name can only reach a test through code
-that mentions it. When a change cannot be explained that way, every test runs.
+that mentions it: as `NAME` in the same file, or as `module.NAME` or `import NAME` in a file that
+also mentions the module. When a change cannot be explained that way, every test runs.
 """
 
 from __future__ import annotations
@@ -12,23 +13,27 @@ import ast
 import contextlib
 import re
 import subprocess
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
-DOCS = ("*.md", "*.rst", "*.txt", "doc/*", "docs/*", ".github/*", "LICENSE*", ".gitignore")
+NOT_CODE = (
+    "*.md", "*.rst", "*.txt", "doc/*", "docs/*", "LICENSE*",
+    ".github/*", ".gitignore", ".gitattributes", ".editorconfig", ".pre-commit-config.yaml",
+)  # fmt: skip
 CLASS_HOOKS = {"__init_subclass__", "__set_name__", "__prepare__", "__mro_entries__"}
 BLOCKS = (ast.If, ast.Try, ast.With, ast.For, ast.While)
 
 
 @dataclass
 class Piece:
-    """A function, or a name bound on import."""
+    """A function, or a name bound on import. Mentions are `name` or, if looked up in an object, `.name`."""
 
     code: tuple[ast.AST, ...]  # what makes it different from another version
-    body: set[str] = field(default_factory=set)  # names mentioned when it is called
-    setup: set[str] = field(default_factory=set)  # names mentioned when it is defined
+    body: set[str] = field(default_factory=set)  # mentioned when it is called
+    setup: set[str] = field(default_factory=set)  # mentioned when it is defined
     calls: set[str] = field(default_factory=set)  # the part of `setup` that may be executed then
     imported: bool = False
 
@@ -38,6 +43,8 @@ class Module:
     functions: dict[str, Piece] = field(default_factory=dict)
     names: dict[str, Piece] = field(default_factory=dict)
     effects: list[ast.AST] = field(default_factory=list)  # statements that run on import and bind no name
+    stars: set[str] = field(default_factory=set)  # modules of which it imports everything
+    words: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -45,19 +52,55 @@ class Impact:
     everything: str = ""  # why every test has to run, or empty
     functions: set[str] = field(default_factory=set)  # path::qualname
     classes: set[str] = field(default_factory=set)  # path::Class, with all of its methods
-    added: set[str] = field(default_factory=set)  # simple names of new functions
 
     def hits(self, function: str) -> bool:
+        return bool(self.everything) or function in self.functions or function.rpartition(".")[0] in self.classes
+
+
+class Names:
+    """Changed names, and where they can be seen."""
+
+    def __init__(self) -> None:
+        self.inside: defaultdict[str, set[str]] = defaultdict(set)  # by file
+        self.through: defaultdict[str, set[str]] = defaultdict(set)  # the modules that have a `.name`
+        self.members: set[str] = set()  # `.name` of attributes and methods, which any code with an object can use
+
+    def add(self, path: str, name: str) -> None:
+        """Takes a qualified name. The name of a class member is the part after the class."""
+        simple = last(name)
+        self.inside[path].add(simple)
+        if "." in name:
+            self.members.add(f".{simple}")
+        else:
+            self.through[f".{simple}"].add(module_name(path))
+
+    def pass_on(self, path: str, module: Module) -> None:
+        """`from module import *` gives a file the names of another one."""
+        for name, modules in list(self.through.items()):
+            if not modules.isdisjoint(module.stars):
+                self.add(path, name[1:])
+
+    def seen_by(self, path: str, module: Module, mentioned: set[str]) -> bool:
         return (
-            bool(self.everything)
-            or function in self.functions
-            or function.rpartition(".")[0] in self.classes
-            or last(function) in self.added
+            not mentioned.isdisjoint(self.inside[path])
+            or not mentioned.isdisjoint(self.members)
+            or any(not self.through[name].isdisjoint(module.words) for name in mentioned & self.through.keys())
         )
+
+    def all(self) -> set[str]:
+        return {name for names in self.inside.values() for name in names}
+
+    def __len__(self) -> int:
+        return sum(map(len, self.inside.values()))
 
 
 def last(name: str) -> str:
-    return name.rpartition("::")[2].rpartition(".")[2]
+    return name.rpartition(".")[2]
+
+
+def module_name(path: str) -> str:
+    parts = path.removesuffix(".py").split("/")
+    return parts[-2] if parts[-1] == "__init__" and len(parts) > 1 else parts[-1]
 
 
 def text(nodes: Iterable[ast.AST]) -> list[str]:
@@ -71,11 +114,9 @@ def mentions(*nodes: ast.AST) -> set[str]:
             if isinstance(child, ast.Name):
                 found.add(child.id)
             elif isinstance(child, ast.Attribute):
-                found.add(child.attr)
-            elif isinstance(child, ast.alias):
-                found.add(child.name.rpartition(".")[2])
+                found.add(f".{child.attr}")
             elif isinstance(child, ast.Constant) and isinstance(child.value, str) and child.value.isidentifier():
-                found.add(child.value)  # getattr(module, "name")
+                found.add(f".{child.value}")  # getattr(module, "name")
     return found
 
 
@@ -89,7 +130,7 @@ def is_text(node: ast.stmt) -> bool:
 
 
 def parse(source: str) -> Module:
-    module = Module()
+    module = Module(words=set(re.findall(r"\w+", source)))
     _read(module, ast.parse(source).body, "")
     return module
 
@@ -122,17 +163,22 @@ def _read(module: Module, body: list[ast.stmt], scope: str) -> None:
             _read_block(module, node, scope)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
-                one = ast.ImportFrom(node.module, [alias], node.level) if isinstance(node, ast.ImportFrom) else alias
+                source = [ast.ImportFrom(node.module, [alias], node.level)] if isinstance(node, ast.ImportFrom) else []
                 if alias.name == "*":
-                    module.effects.append(one)
+                    module.effects += source
+                    module.stars.add(last(getattr(node, "module", None) or ""))
                 else:
                     name = alias.asname or alias.name.partition(".")[0]
-                    _add(module.names, scope + name, Piece((one,), setup=mentions(alias), imported=True))
+                    origin = {f".{alias.name}"} if source else set()
+                    _add(module.names, scope + name, Piece((*source, alias), setup=origin, imported=True))
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             value = [node.value] if node.value else []
+            if ".__doc__" in mentions(*targets) or "__doc__" in mentions(*targets):
+                continue
             for name in mentions(*targets):
-                _add(module.names, scope + name, Piece((node,), setup=mentions(*value), calls=calls(*value)))
+                piece = Piece((node,), setup=mentions(*value), calls=calls(*value))
+                _add(module.names, scope + name.removeprefix("."), piece)
         elif not isinstance(node, ast.Pass) and not is_text(node):
             module.effects.append(node)
 
@@ -174,11 +220,11 @@ def impact(
     `loaded` lists the files that the traced run had imported.
     """
     result = Impact()
-    names: set[str] = set()  # these names may now mean something else
-    executed: set[str] = set()  # calling these may now do something else
+    names = Names()  # these may now mean something else
+    executed = Names()  # calling these may now do something else
 
     for path in sorted(old.keys() | new.keys()):
-        if any(fnmatch(path, pattern) for pattern in DOCS):
+        if any(fnmatch(path, pattern) for pattern in NOT_CODE):
             continue
         if not path.endswith(".py"):
             return Impact(everything=f"{path} is not Python")
@@ -193,21 +239,27 @@ def impact(
         if path in old and path in new and text(before.effects) != text(after.effects):
             return Impact(everything=f"{path} changed a statement that runs on import")
 
+        changed = []
         for name in _differences(before.functions, after.functions):
             owner, _, simple = name.rpartition(".")
             if simple in CLASS_HOOKS:
                 return Impact(everything=f"{path} changed {name}, which runs when classes are created")
-            executed |= {simple, last(owner)} - {""}
             if name in before.functions:
                 result.functions.add(f"{path}::{name}")
+                for part in filter(None, (name, owner)):
+                    executed.add(path, part)
             else:
-                result.added.add(simple)
-        for name in _differences(before.names, after.names):
-            names.add(last(name))
-            result.classes.add(f"{path}::{name}")
+                changed.append(name)
+        for name in changed + _differences(before.names, after.names):
+            # A new method or attribute is a change to its class: library code may use it without mentioning it.
+            for part in filter(None, (name, name.rpartition(".")[0])):
+                names.add(path, part)
+                result.classes.add(f"{path}::{part}")
 
     if names or executed:
-        _spread(result, names, executed, tree)
+        # What the traced run did not import cannot pass anything on to a test: examples, scripts, documentation.
+        in_use = {path: source for path, source in tree if loaded is None or path in loaded or path in new}
+        _spread(result, names, executed, in_use)
     return result
 
 
@@ -218,31 +270,33 @@ def _differences(before: Mapping[str, Piece], after: Mapping[str, Piece]) -> lis
     return [name for name in before.keys() | after.keys() if not same(name)]
 
 
-def _spread(result: Impact, names: set[str], executed: set[str], tree: Iterable[tuple[str, str]]) -> None:
+def _spread(result: Impact, names: Names, executed: Names, unread: dict[str, str]) -> None:
     """Follows changed names through import-time code, then to every function that mentions them."""
-    unread, modules = dict(tree), {}
-    growing = True
-    while growing:
-        size = len(names) + len(executed) + len(result.functions)
-        any_of_them = re.compile(rf"\b(?:{'|'.join(map(re.escape, names | executed))})\b")
-        for path in [path for path, source in unread.items() if any_of_them.search(source)]:
+    modules: dict[str, Module] = {}
+    size = -1
+    while size != (size := len(names) + len(executed) + len(result.functions)):
+        mention = re.compile(rf"import \*|\b(?:{'|'.join(map(re.escape, names.all() | executed.all()))})\b")
+        for path in [path for path, source in unread.items() if mention.search(source)]:
             with contextlib.suppress(SyntaxError):
                 modules[path] = parse(unread.pop(path))
         for path, module in modules.items():
+            names.pass_on(path, module)
+            executed.pass_on(path, module)
             for name, piece in module.names.items():
-                if piece.setup & names or piece.calls & executed:
-                    names.add(last(name))
+                if names.seen_by(path, module, piece.setup) or executed.seen_by(path, module, piece.calls):
+                    names.add(path, name)
                     result.classes.add(f"{path}::{name}")
-                elif piece.imported and piece.setup & executed:
-                    executed.add(last(name))  # it may have another name here
+                elif piece.imported and executed.seen_by(path, module, piece.setup):
+                    executed.add(path, name)  # it may have another name here
             for name, piece in module.functions.items():
-                if piece.setup & names or piece.calls & executed:
+                if names.seen_by(path, module, piece.setup) or executed.seen_by(path, module, piece.calls):
                     result.functions.add(f"{path}::{name}")
-                    executed.add(last(name))
-        growing = len(names) + len(executed) + len(result.functions) > size
+                    executed.add(path, name)
 
     for path, module in modules.items():
-        result.functions |= {f"{path}::{name}" for name, piece in module.functions.items() if piece.body & names}
+        for name, piece in module.functions.items():
+            if names.seen_by(path, module, piece.body):
+                result.functions.add(f"{path}::{name}")
 
 
 def changed_files(root: Path, base: str, target: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
@@ -265,9 +319,9 @@ def changed_files(root: Path, base: str, target: str | None = None) -> tuple[dic
 def python_files(root: Path) -> Iterable[tuple[str, str]]:
     listed = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.py")
     for path in filter(None, listed.split("\0")):
-        text = _read_text(root / path)
-        if text is not None:
-            yield path, text
+        source = _read_text(root / path)
+        if source is not None:
+            yield path, source
 
 
 def _git(root: Path, *args: str) -> str:

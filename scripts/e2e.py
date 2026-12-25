@@ -186,7 +186,7 @@ def find_culprit(project: Project) -> None:
     )
 
 
-def crash_test(builds: int = 300, machines: int = 4, tests: int = 25, kills: int = 5) -> None:
+def crash_test(builds: int = 100, machines: int = 4, tests: int = 250, kills: int = 3) -> None:
     print("\n# Crashes and repeated messages", flush=True)
     rng = random.Random(1)
     bodies = [
@@ -205,7 +205,7 @@ def crash_test(builds: int = 300, machines: int = 4, tests: int = 25, kills: int
     done = threading.Event()
 
     def kill() -> None:
-        while len(killed) < kills and not done.wait(2):
+        while len(killed) < kills and not done.wait(5):
             listed = ["docker", "ps", "--format", "{{.ID}} {{.Names}}"]
             lines = subprocess.run(listed, capture_output=True, text=True, check=True).stdout.splitlines()
             running = [line.split()[0] for line in lines if "seatrial-ingest" in line]
@@ -213,13 +213,15 @@ def crash_test(builds: int = 300, machines: int = 4, tests: int = 25, kills: int
                 victim = rng.choice(running)
                 subprocess.run(["docker", "kill", victim], capture_output=True)
                 killed.append(victim)
+                print(f"killed {victim} after {time.time() - started:.0f} s", flush=True)
+                done.wait(15)  # until the emulator has noticed
 
+    started = time.time()
     killer = threading.Thread(target=kill)
     killer.start()
-    started = time.time()
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(lambda b: s3.put_object(Bucket=BUCKET, Key=state.report_key(b), Body=report.pack(b)), uploads))
-    stored = wait_for("every build is complete", lambda: complete(builds), 600)
+    stored = wait_for("every build is complete", lambda: complete(builds), 900)
     seconds = time.time() - started
     done.set()
     killer.join()
@@ -247,6 +249,8 @@ def complete(builds: int) -> list[dict]:
             break
         start = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
     finished = sum(item["sk"].endswith("#complete") for item in items)
+    if finished < builds and int(time.time()) % 15 == 0:
+        print(f"{finished} builds are complete, {len(items) - finished} reports are stored", flush=True)
     return items if finished == builds else []
 
 

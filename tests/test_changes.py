@@ -40,13 +40,16 @@ class Base:
 class Square(Base):
     def name(self):
         return "square"
+
+def total(shapes):
+    return sum(shape.area() for shape in shapes)
 """
 SETTINGS = "LIMIT = 10\ndef helper():\n    return 1\n"
 REGISTRY = "def build(n):\n    return list(range(n))\n"
 FILES = {"app.py": APP, "settings.py": SETTINGS, "registry.py": REGISTRY}
 EVERY = {
     "app.py::twice", "app.py::add", "app.py::step", "app.py::capped", "app.py::ready", "app.py::Base.area",
-    "app.py::Square.name", "settings.py::helper", "registry.py::build",
+    "app.py::Square.name", "app.py::total", "settings.py::helper", "registry.py::build",
 }  # fmt: skip
 
 
@@ -66,15 +69,19 @@ def affected(path, before, after, files=FILES):
         pytest.param("app.py", "return x + y", "return x + y  # sum", set(), id="comment"),
         pytest.param("app.py", "y=1", "y=2", {"app.py::add"}, id="default argument"),
         pytest.param("app.py", "f(f(*args))", "f(*args)", {"app.py::twice", "app.py::step"}, id="decorator"),
-        pytest.param("app.py", "size = 3", "size = 4", {"app.py::Base.area"}, id="class attribute"),
+        pytest.param(
+            "app.py", "size = 3", "size = 4", {"app.py::Base.area", "app.py::Square.name"}, id="class attribute"
+        ),
         pytest.param("settings.py", "return 1", "return 2", {"settings.py::helper"}, id="function in a table"),
         pytest.param("settings.py", "10", "20", {"app.py::capped", "app.py::ready"}, id="constant in another file"),
         pytest.param("registry.py", "range(n)", "range(1, n)", {"registry.py::build", "app.py::ready"}, id="import"),
         pytest.param("app.py", "class Square(Base):", "class Square:", {"app.py::Square.name"}, id="base class"),
         pytest.param(
             "app.py", "class Square(Base):\n", "class Square(Base):\n    def area(self):\n        return 0\n",
-            {"app.py::Base.area"}, id="new method that overrides one",
+            {"app.py::Square.name", "app.py::total"}, id="new method that overrides one",
         ),
+        pytest.param("app.py", "import registry\n", "import registry\nimport os\n", set(), id="new import"),
+        pytest.param("app.py", "class Base:", "step.__doc__ = 'Steps.'\n\nclass Base:", set(), id="docstring by hand"),
         pytest.param("app.py", "def ready", "def unrelated():\n    pass\n\ndef ready", set(), id="new function"),
     ],
 )  # fmt: skip
@@ -109,11 +116,49 @@ def test_a_file_that_the_tests_never_import_cannot_affect_them():
     assert not impact(old, new, new.items(), loaded={"app.py"}).everything
 
 
+def test_a_script_that_the_tests_never_import_passes_nothing_on():
+    files = {
+        "app.py": "def load():\n    return 1\n",
+        "example.py": "import app\nDATA = app.load()\n",
+        "other.py": "def f():\n    import example\n    return example.DATA\n",
+    }
+    new = {"app.py": "def load():\n    return 2\n"}
+    tree = {**files, **new}
+    assert impact({"app.py": files["app.py"]}, new, tree.items()).hits("other.py::f")
+    assert not impact({"app.py": files["app.py"]}, new, tree.items(), loaded={"app.py", "other.py"}).hits("other.py::f")
+
+
+def test_a_name_is_seen_through_the_modules_that_pass_it_on():
+    files = {
+        "pkg/__init__.py": "from pkg.parts import *\n",
+        "pkg/parts/__init__.py": "from .rules import *\n",
+        "pkg/parts/rules.py": "LIMIT = 1\n",
+        "user.py": "import pkg\ndef f():\n    return pkg.LIMIT\n",
+        "stranger.py": "import other\ndef f():\n    return other.LIMIT\n",
+    }
+    new = {"pkg/parts/rules.py": "LIMIT = 2\n"}
+    change = impact({"pkg/parts/rules.py": "LIMIT = 1\n"}, new, {**files, **new}.items())
+    assert change.hits("user.py::f") and not change.hits("stranger.py::f")
+
+
 def test_a_name_imported_under_another_name_is_followed():
     files = {"a.py": "X = 1\n", "b.py": "from a import X as Y\nZ = Y + 1\ndef f():\n    return Z\n"}
     new = {"a.py": "X = 2\n"}
     change = impact({"a.py": files["a.py"]}, new, {**files, **new}.items())
     assert change.hits("b.py::f")
+
+
+def test_names_belong_to_their_file():
+    """Two files use `LIMIT`, but only one of them gets it from the file that changed."""
+    files = {
+        "a.py": "LIMIT = 1\ndef f():\n    return LIMIT\n",
+        "b.py": "LIMIT = 5\ndef f():\n    return LIMIT\n",
+        "c.py": "import a\ndef f():\n    return a.LIMIT\n",
+        "d.py": "from a import LIMIT\ndef f():\n    return LIMIT\n",
+    }
+    new = {"a.py": files["a.py"].replace("1", "2")}
+    change = impact({"a.py": files["a.py"]}, new, {**files, **new}.items())
+    assert [path for path in files if change.hits(f"{path}::f")] == ["a.py", "c.py", "d.py"]
 
 
 def test_a_deleted_function_affects_the_tests_that_ran_it():
